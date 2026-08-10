@@ -15,7 +15,10 @@
 # Commands:
 #   ./apt-patch.sh diagnose                        # read-only overview (safe for an SSH loop)
 #   ./apt-patch.sh migrate-plan                    # read-only migration-assessment report
-#   ./apt-patch.sh patch [--yes] [--dist-upgrade] [--with-thirdparty]
+#   ./apt-patch.sh patch [--yes] [--dist-upgrade] [--with-thirdparty] [--trust-archive] [--force]
+#                        #   --trust-archive: accept the EOL archive's expired signing keys (required
+#                        #   for archive.debian.org, whose release keys expire by policy)
+#                        #   --force: proceed even if preflight flags the host as a rebuild candidate
 #   ./apt-patch.sh cleanup-kernels                 # apt-get autoremove old kernels, with preview
 #   ./apt-patch.sh verify [URL] [--reset-failed]   # post-reboot validation (+ optional portal test)
 #   ./apt-patch.sh bundle                          # tar.gz the evidence directory for the ticket
@@ -95,21 +98,22 @@ detect_distro(){
 }
 
 build_sources(){
+  local T=""; [[ "${TRUST_ARCHIVE:-0}" == 1 ]] && T="[trusted=yes] "
   if [[ "$DISTRO" == debian ]]; then
     local major="${VER%%.*}"
     local secsuite
     if [[ -n "$major" && "$major" -ge 11 ]]; then secsuite="${CODENAME}-security"; else secsuite="${CODENAME}/updates"; fi
     ARCHIVE_HOST="archive.debian.org"
     NEW_SOURCES="# Managed by apt-patch.sh — EOL archive for ${CODENAME}
-deb http://archive.debian.org/debian ${CODENAME} main contrib non-free
-deb http://archive.debian.org/debian-security ${secsuite} main contrib non-free"
+deb ${T}http://archive.debian.org/debian ${CODENAME} main contrib non-free
+deb ${T}http://archive.debian.org/debian-security ${secsuite} main contrib non-free"
     CHECK_URL="http://archive.debian.org/debian/dists/${CODENAME}/Release"
   else
     ARCHIVE_HOST="old-releases.ubuntu.com"
     NEW_SOURCES="# Managed by apt-patch.sh — EOL archive for ${CODENAME}
-deb http://old-releases.ubuntu.com/ubuntu ${CODENAME} main restricted universe multiverse
-deb http://old-releases.ubuntu.com/ubuntu ${CODENAME}-updates main restricted universe multiverse
-deb http://old-releases.ubuntu.com/ubuntu ${CODENAME}-security main restricted universe multiverse"
+deb ${T}http://old-releases.ubuntu.com/ubuntu ${CODENAME} main restricted universe multiverse
+deb ${T}http://old-releases.ubuntu.com/ubuntu ${CODENAME}-updates main restricted universe multiverse
+deb ${T}http://old-releases.ubuntu.com/ubuntu ${CODENAME}-security main restricted universe multiverse"
     CHECK_URL="http://old-releases.ubuntu.com/ubuntu/dists/${CODENAME}/Release"
   fi
 }
@@ -148,6 +152,7 @@ stash_thirdparty(){
   done
   shopt -u nullglob
   [[ "$moved" == 0 ]] && info "  (no third-party sources in ${SOURCES_D})"
+  return 0
 }
 restore_thirdparty(){
   [[ -n "$THIRDPARTY_STASH" && -d "$THIRDPARTY_STASH" ]] || return 0
@@ -190,18 +195,22 @@ cmd_diagnose(){
   apt-get "${APT_OPTS[@]}" update 2>&1 | grep -iE 'Err|404|NO_PUBKEY|no longer|Release' | sed 's/^/  /' | head -12 || echo "  (clean)"
   echo -n "Pending upgrades: "; apt list --upgradable 2>/dev/null | grep -vc '^Listing' || true
   echo "Web-facing listeners:"; ss -tlnp 2>/dev/null | grep -E ':(80|443)\b' | grep -oE '"[a-z0-9_-]+"' | sort -u | sed 's/^/  /' || echo "  (none on 80/443)"
+  preflight_risk
+  if [[ ${#RISK[@]} -eq 0 ]]; then echo "Risk: none elevated"
+  else echo "Risk signals:"; printf '  - %s\n' "${RISK[@]}"; [[ ${#RISK[@]} -ge 2 ]] && echo "  => REBUILD candidate (patch would require --force)"; fi
   echo "==============================================================="
 }
 
 cmd_patch(){
-  local auto_yes=0 dist=0 keep_tp=0
+  local auto_yes=0 dist=0 keep_tp=0; TRUST_ARCHIVE=0; FORCE=0
   for a in "$@"; do case "$a" in
-    --yes) auto_yes=1 ;; --dist-upgrade) dist=1 ;; --with-thirdparty) keep_tp=1 ;;
+    --yes) auto_yes=1 ;; --dist-upgrade) dist=1 ;; --with-thirdparty) keep_tp=1 ;; --trust-archive) TRUST_ARCHIVE=1 ;; --force) FORCE=1 ;;
   esac; done
   need_root; detect_init; detect_distro; build_sources; new_evid
 
   echo; warn "Host: $(hostname -f)  |  ${PRETTY_NAME:-?} (${CODENAME}, ${ARCH}) | init: ${INIT}"
   [[ "$DERIV" == 1 ]] && warn "Detected as a ${DISTRO} derivative — archive URLs assume ${DISTRO}; verify before proceeding."
+  preflight_risk; preflight_gate
   confirm "Has a VMware/vCenter snapshot of this server been taken?" || die "Aborted. Take a snapshot first, then re-run."
 
   info "== PHASE 1: source preparation =="
@@ -210,10 +219,33 @@ cmd_patch(){
   mkdir -p "${EVID}/sources.list.d.backup"; cp -a "$SOURCES_D"/. "${EVID}/sources.list.d.backup/" 2>/dev/null || true
   printf '%s\n' "$NEW_SOURCES" > "$SOURCES_MAIN"
   ok "Wrote archive sources to ${SOURCES_MAIN}:"; sed 's/^/    /' "$SOURCES_MAIN"
+  [[ "$TRUST_ARCHIVE" == 1 ]] && warn "  --trust-archive: OS archive sources marked [trusted=yes] (accepts EOL expired signing keys)."
   if [[ "$keep_tp" == 0 ]]; then stash_thirdparty; else warn "  keeping third-party sources (--with-thirdparty)"; fi
+  # clear any stale/corrupt cached index files (e.g. DATA_ERROR_MAGIC on Translation-*)
+  rm -rf /var/lib/apt/lists/partial/* /var/lib/apt/lists/*Translation* 2>/dev/null || true
 
   info "== PHASE 2: refresh indexes + capture BEFORE =="
-  apt-get "${APT_OPTS[@]}" update 2>&1 | tee "${EVID}/apt-update.log" | tail -8
+  set +e
+  apt-get "${APT_OPTS[@]}" update 2>&1 | tee "${EVID}/apt-update.log" | tail -10
+  local urc="${PIPESTATUS[0]}"
+  set -e
+  # EOL archives are signed with EXPIRED keys (EXPKEYSIG) / missing keys (NO_PUBKEY).
+  # This is inherent to archive.debian.org; it cannot be "fixed" by updating the keyring.
+  if grep -qiE 'EXPKEYSIG|NO_PUBKEY|is not signed' "${EVID}/apt-update.log" 2>/dev/null; then
+    if [[ "$TRUST_ARCHIVE" == 1 ]]; then
+      warn "Archive signed with expired/absent keys — proceeding because --trust-archive is set."
+    else
+      warn "The EOL archive is signed with EXPIRED or missing keys:"
+      grep -iE 'EXPKEYSIG|NO_PUBKEY' "${EVID}/apt-update.log" | sed 's/^/    /' | head -6
+      echo
+      warn "This is normal for archive.${DISTRO}.org EOL releases — the signing keys expired by policy"
+      warn "and updating the keyring does NOT clear it. To proceed you must consciously trust the"
+      warn "official archive over HTTP. Re-run with --trust-archive to mark the OS sources [trusted=yes]:"
+      echo -e "    ${c_grn}$0 patch --trust-archive${c_off}"
+      [[ "$keep_tp" == 0 ]] && restore_thirdparty
+      die "Stopped: signature verification cannot pass on an EOL archive without --trust-archive."
+    fi
+  fi
   capture_state before; ok "Captured."
 
   info "== PHASE 3: upgrade =="
@@ -347,9 +379,16 @@ cmd_migrate_plan(){
     echo "## Package inventory"; echo
     echo "- Total installed packages: **$(dpkg -l 2>/dev/null | grep -c '^ii')**"
     echo
-    echo "### Packages not from the OS archive (local / obsolete / third-party)"; echo
-    echo "These need re-provisioning or a vendor repo on the target OS:"; echo; echo '```'
-    apt list --installed 2>/dev/null | grep -E '/now ' | sed 's/\/now.*//' | sort || true
+    echo "### Packages not available from any configured repo (obsolete / third-party / local)"; echo
+    echo "Installed packages with no candidate in the current APT indexes — these need"; echo "re-provisioning or a vendor repo on the target OS:"; echo; echo '```'
+    local avail; avail="$(mktemp)"
+    grep -h '^Package: ' /var/lib/apt/lists/*_Packages 2>/dev/null | awk '{print $2}' | sort -u > "$avail"
+    if [[ -s "$avail" ]]; then
+      comm -23 <(dpkg-query -W -f='${Package}\n' 2>/dev/null | sort -u) "$avail"
+    else
+      echo "(no package indexes present — run apt-get update against the archive first for accurate detection)"
+    fi
+    rm -f "$avail"
     echo '```'; echo
     echo "## Migration notes"; echo
     if [[ "$DISTRO" == debian ]]; then
@@ -367,6 +406,46 @@ cmd_migrate_plan(){
 }
 
 cmd_bundle(){ need_root; latest_evid; local o="${EVID}.tar.gz"; tar -czf "$o" -C "$(dirname "$EVID")" "$(basename "$EVID")"; ok "Bundled: ${o}"; echo "$o"; }
+
+# ---- preflight risk assessment -------------------------------------------
+declare -a RISK
+preflight_risk(){
+  RISK=()
+  case "$ARCH" in
+    i386|armel|armhf|powerpc|mips*) RISK+=("32-bit/legacy arch (${ARCH}); modern releases drop it — rebuild likely targets a different arch") ;;
+  esac
+  local run newest
+  run="$(uname -r)"
+  newest="$(ls -1 /boot/vmlinuz-* 2>/dev/null | sed 's#.*/vmlinuz-##' | sort -V | tail -1)"
+  [[ -n "$newest" && "$newest" != "$run" ]] && RISK+=("running kernel ${run} is not the newest installed (${newest}) — a prior upgrade was never rebooted")
+  if dpkg -l 2>/dev/null | awk '/^ii/{print $2}' | grep -qiE '^(xserver-xorg-core|lightdm|gdm3?|libreoffice-core|gnome-shell|task-desktop)(:.*)?$'; then
+    RISK+=("desktop packages present (Xorg / display-manager / LibreOffice) on a server")
+  fi
+  [[ "$INIT" != systemd ]] && RISK+=("legacy init (${INIT}); a supported target uses systemd — expect service/unit changes")
+  local avail obs
+  avail="$(grep -h '^Package: ' /var/lib/apt/lists/*_Packages 2>/dev/null | awk '{print $2}' | sort -u)"
+  if [[ -n "$avail" ]]; then
+    obs="$(comm -23 <(dpkg-query -W -f='${Package}\n' 2>/dev/null | sort -u) <(echo "$avail") | wc -l)"
+    [[ "${obs:-0}" -gt 150 ]] && RISK+=("${obs} installed packages have no candidate in the archive — system was likely dragged across releases")
+  fi
+}
+preflight_gate(){ # honors FORCE
+  if [[ ${#RISK[@]} -eq 0 ]]; then ok "Preflight: no elevated-risk signals."; return 0; fi
+  warn "Preflight risk signals (${#RISK[@]}):"; printf '    - %s\n' "${RISK[@]}"
+  if [[ ${#RISK[@]} -ge 2 ]]; then
+    echo
+    warn "This host looks like a REBUILD candidate, not a patch target."
+    warn "Automated patching risks leaving it unbootable/half-upgraded; migrating the"
+    warn "application to a fresh supported build is the sounder path."
+    if [[ "${FORCE:-0}" == 1 ]]; then
+      warn "--force is set — proceeding anyway. You own the risk (ensure snapshot + console access)."
+    else
+      warn "To override and patch anyway, re-run with --force."
+      die "Stopped by preflight (high risk). Re-run with --force to override."
+    fi
+  fi
+  return 0
+}
 
 main(){
   local cmd="${1:-}"; shift || true

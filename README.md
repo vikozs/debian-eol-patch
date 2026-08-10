@@ -28,7 +28,7 @@ The **init system is auto-detected** (`systemd` vs `sysvinit`) from `/proc/1/com
 |---|---|---|
 | `diagnose` | Distro/codename/arch/init, archive reachability, current sources, pending upgrades, web listeners | No — safe for an SSH loop |
 | `migrate-plan` | Per-host migration-assessment report (`/root/migrate-plan-<host>.md`) | No — read-only |
-| `patch [--yes] [--dist-upgrade] [--with-thirdparty]` | Snapshot gate → repoint to archive → `apt-get update` → upgrade → validate → interactive reboot prompt | Yes |
+| `patch [--yes] [--dist-upgrade] [--with-thirdparty] [--trust-archive]` | Snapshot gate → repoint to archive → `apt-get update` → upgrade → validate → interactive reboot prompt. `--trust-archive` accepts the archive's expired signing keys (see below) | Yes |
 | `cleanup-kernels` | `apt-get autoremove --purge` old kernels, with a dry-run preview | Yes (prompted) |
 | `verify [URL] [--reset-failed]` | Post-reboot checks + optional functional test. On systemd, splits **new** failed units from **pre-existing** | No (unless `--reset-failed`) |
 | `bundle` | `tar.gz` the evidence directory for the ticket | No |
@@ -70,6 +70,7 @@ for h in host1 host2 host3; do ssh root@$h './apt-patch.sh verify'; done
 - **Snapshot gate.** `patch` refuses to proceed until you confirm a VMware/vCenter snapshot exists.
 - **Idempotent.** Re-running is safe. `sources.list` is rewritten to the archive (original backed up into the evidence dir), and third-party sources under `sources.list.d/` are set aside for the transaction and restored afterwards — so a broken third-party key (e.g. a Nagios repo with `NO_PUBKEY`) can't derail the OS upgrade.
 - **Expired releases handled.** `Acquire::Check-Valid-Until=false` lets APT use the archived, past-`Valid-Until` `Release` files.
+- **Expired signing keys are a conscious choice.** EOL archives (notably `archive.debian.org`) are signed with keys that have expired *by policy* — updating the keyring does not fix this. `patch` stops and explains rather than silently bypassing verification; re-run with `--trust-archive` to mark the OS sources `[trusted=yes]` and accept the official archive over HTTP. This is required for essentially every EOL Debian host.
 - **Conservative upgrade.** Default is `apt-get upgrade` (won't remove packages). If APT reports packages *kept back*, re-run with `--dist-upgrade`.
 - **Init-aware.** systemd and sysvinit are both handled; `--failed`/`reset-failed` logic only runs where systemd exists.
 - **Evidence.** Every run writes a timestamped bundle under `/root/apt-patch-evidence/` (dpkg lists before/after, pending-upgrade counts, listening-port diffs, apache configtest, apt logs, `SUMMARY.txt`).
