@@ -64,9 +64,22 @@ detect_distro(){
   # shellcheck disable=SC1091
   . /etc/os-release
   DERIV=0
+  # codename: try several sources (older Debian lacks VERSION_CODENAME)
   CODENAME="${VERSION_CODENAME:-}"
   [[ -z "$CODENAME" ]] && CODENAME="$(lsb_release -cs 2>/dev/null || true)"
-  [[ -n "$CODENAME" ]] || die "Cannot determine release codename."
+  # from VERSION="9 (stretch)" -> stretch
+  [[ -z "$CODENAME" || "$CODENAME" == "n/a" ]] && CODENAME="$(sed -n 's/.*(\([a-z][a-z]*\)).*/\1/p' <<<"${VERSION:-}")"
+  # Debian: derive from /etc/debian_version if it is a codename (e.g. buster/sid)
+  [[ -z "$CODENAME" && -r /etc/debian_version ]] && grep -qiE '^[a-z]+/' /etc/debian_version 2>/dev/null && \
+    CODENAME="$(cut -d/ -f1 /etc/debian_version)"
+  # last resort: map Debian major -> codename
+  if [[ -z "$CODENAME" && "${ID:-}" == debian ]]; then
+    case "${VERSION_ID%%.*}" in
+      8) CODENAME=jessie;; 9) CODENAME=stretch;; 10) CODENAME=buster;;
+      11) CODENAME=bullseye;; 12) CODENAME=bookworm;; 13) CODENAME=trixie;;
+    esac
+  fi
+  [[ -n "$CODENAME" && "$CODENAME" != "n/a" ]] || die "Cannot determine release codename (got '${CODENAME:-}'). Install lsb-release or check /etc/os-release."
   VER="${VERSION_ID:-}"; ARCH="$(dpkg --print-architecture 2>/dev/null || echo '?')"
 
   case "${ID:-}" in
