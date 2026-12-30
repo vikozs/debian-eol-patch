@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.3
+- **Fix:** `patch` and `diagnose` stopped without a message on healthy hosts, on hosts
+  without cached package indexes and on hosts without a kernel in `/boot`.
+- **Signatures are checked with `--trust-archive`.** Only the expiry of a known key is
+  accepted. Every `Release` file must be signed by a key from the host's keyring, and
+  `[trusted=yes]` is used only for the run, never written to `sources.list`. If an
+  earlier version left it there, the next `patch` removes it.
+- **Incomplete `apt-get update` stops the run** before the upgrade instead of ending in
+  "No outstanding upgrades".
+- Third-party sources are restored also when the run is interrupted or fails.
+- Added tests and CI.
+
 ## v1.2
 - **Preflight risk assessment.** `patch` now scores the host (32-bit/legacy arch,
   running kernel older than newest installed, desktop packages on a server, legacy

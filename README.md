@@ -28,7 +28,7 @@ The **init system is auto-detected** (`systemd` vs `sysvinit`) from `/proc/1/com
 |---|---|---|
 | `diagnose` | Distro/codename/arch/init, archive reachability, current sources, pending upgrades, web listeners | No — safe for an SSH loop |
 | `migrate-plan` | Per-host migration-assessment report (`/root/migrate-plan-<host>.md`) | No — read-only |
-| `patch [--yes] [--dist-upgrade] [--with-thirdparty] [--trust-archive]` | Snapshot gate → repoint to archive → `apt-get update` → upgrade → validate → interactive reboot prompt. `--trust-archive` accepts the archive's expired signing keys (see below) | Yes |
+| `patch [--yes] [--dist-upgrade] [--with-thirdparty] [--trust-archive]` | Snapshot gate → repoint to archive → `apt-get update` → upgrade → validate → interactive reboot prompt. `--trust-archive` accepts expired archive signing keys, signatures are still checked (see below) | Yes |
 | `cleanup-kernels` | `apt-get autoremove --purge` old kernels, with a dry-run preview | Yes (prompted) |
 | `verify [URL] [--reset-failed]` | Post-reboot checks + optional functional test. On systemd, splits **new** failed units from **pre-existing** | No (unless `--reset-failed`) |
 | `bundle` | `tar.gz` the evidence directory for the ticket | No |
@@ -70,7 +70,8 @@ for h in host1 host2 host3; do ssh root@$h './apt-patch.sh verify'; done
 - **Snapshot gate.** `patch` refuses to proceed until you confirm a VMware/vCenter snapshot exists.
 - **Idempotent.** Re-running is safe. `sources.list` is rewritten to the archive (original backed up into the evidence dir), and third-party sources under `sources.list.d/` are set aside for the transaction and restored afterwards — so a broken third-party key (e.g. a Nagios repo with `NO_PUBKEY`) can't derail the OS upgrade.
 - **Expired releases handled.** `Acquire::Check-Valid-Until=false` lets APT use the archived, past-`Valid-Until` `Release` files.
-- **Expired signing keys are a conscious choice.** EOL archives (notably `archive.debian.org`) are signed with keys that have expired *by policy* — updating the keyring does not fix this. `patch` stops and explains rather than silently bypassing verification; re-run with `--trust-archive` to mark the OS sources `[trusted=yes]` and accept the official archive over HTTP. This is required for essentially every EOL Debian host.
+- **Expired signing keys are a conscious choice.** EOL archives (notably `archive.debian.org`) are signed with keys that have expired *by policy*, and updating the keyring does not fix this. `patch` stops and explains; re-run with `--trust-archive` to accept them. Expiry is the only thing it forgives: before the upgrade, the script checks with `gpgv` that every `Release` file APT downloaded is signed by a key from the keyring already on the host. The `[trusted=yes]` mark lives in a temporary source list for that run and never reaches `sources.list`. This is needed on essentially every EOL Debian host. A later manual `apt-get update` will report the expired key again, which is expected.
+- **Incomplete indexes stop the run.** If `apt-get update` cannot refresh every index, nothing is upgraded, so a missing security suite is never reported as "no outstanding upgrades".
 - **Conservative upgrade.** Default is `apt-get upgrade` (won't remove packages). If APT reports packages *kept back*, re-run with `--dist-upgrade`.
 - **Init-aware.** systemd and sysvinit are both handled; `--failed`/`reset-failed` logic only runs where systemd exists.
 - **Evidence.** Every run writes a timestamped bundle under `/root/apt-patch-evidence/` (dpkg lists before/after, pending-upgrade counts, listening-port diffs, apache configtest, apt logs, `SUMMARY.txt`).
@@ -81,7 +82,7 @@ The line most scanners want — *"no outstanding security updates remain"* — i
 
 ## Requirements
 
-`bash`, `apt`, and `curl` or `wget`. Access to the vendor archive over HTTP.
+`bash`, `apt`, `gpgv` (comes with `apt`), and `curl` or `wget`. Access to the vendor archive over HTTP.
 
 ## Status
 
