@@ -33,7 +33,6 @@
 
 set -euo pipefail
 export LC_ALL=C   # the output of APT and dpkg is parsed below
-umask 077         # evidence and backups are for root only
 
 OS_RELEASE="/etc/os-release"
 DEBIAN_VERSION="/etc/debian_version"
@@ -219,7 +218,10 @@ cleanup(){
 }
 
 # ---- evidence -------------------------------------------------------------
-new_evid(){ RUN_ID="$(hostname -s)-$(date +%Y%m%d-%H%M%S)"; EVID="${EVID_ROOT}/${RUN_ID}"; mkdir -p "$EVID"; info "Evidence: ${EVID}"; }
+# Only these directories are closed. A stricter umask for the whole script would
+# also reach APT, and its indexes have to stay readable for everyone.
+private_dir(){ mkdir -p "$@" && chmod 700 "$@"; }
+new_evid(){ RUN_ID="$(hostname -s)-$(date +%Y%m%d-%H%M%S)"; EVID="${EVID_ROOT}/${RUN_ID}"; private_dir "$EVID_ROOT" "$EVID"; info "Evidence: ${EVID}"; }
 # "latest" moves only once the state before the upgrade is recorded: verify and
 # bundle must not pick up a run that was stopped earlier.
 publish_evid(){ ln -sfn "$EVID" "${EVID_ROOT}/latest"; }
@@ -279,7 +281,7 @@ is_retired_mirror(){ # $1 file -> 0 when every source in it is a regular vendor 
 backup_sources(){ # original files for the operator, a copy without passwords as evidence
   local f
   BACKUP="${BACKUP_ROOT}/${RUN_ID}"
-  mkdir -p "${BACKUP}/sources.list.d" "${EVID}/sources.redacted" \
+  private_dir "$BACKUP_ROOT" "$BACKUP" && mkdir -p "${BACKUP}/sources.list.d" "${EVID}/sources.redacted" \
     && { [[ ! -e "$SOURCES_MAIN" ]] || cp -a "$SOURCES_MAIN" "${BACKUP}/sources.list"; } \
     && { [[ ! -d "$SOURCES_D" ]] || cp -a "$SOURCES_D"/. "${BACKUP}/sources.list.d/"; } \
     || die "Cannot back up the APT sources to ${BACKUP}. Nothing was changed."
@@ -302,7 +304,7 @@ restore_main(){
 
 stash_sources(){ # $1 = 1 to keep third-party sources active
   local f moved=0
-  mkdir -p "$STASH"
+  private_dir "$BACKUP_ROOT" "$STASH"
   for f in "$SOURCES_D"/*.list "$SOURCES_D"/*.sources; do
     [[ -f "$f" ]] || continue
     if is_retired_mirror "$f"; then info "  set aside vendor mirror: $(basename "$f") (the archive replaces it)"
@@ -638,7 +640,7 @@ cmd_migrate_plan(){
 }
 
 # Versions before 1.4 kept the original sources, passwords included, among the evidence.
-cmd_bundle(){ need_root; latest_evid; local o="${EVID}.tar.gz"; tar -czf "$o" --exclude='sources.list.backup' --exclude='sources.list.d.backup' -C "$(dirname "$EVID")" "$(basename "$EVID")"; ok "Bundled: ${o}"; echo "$o"; }
+cmd_bundle(){ need_root; latest_evid; local o="${EVID}.tar.gz"; (umask 077; tar -czf "$o" --exclude='sources.list.backup' --exclude='sources.list.d.backup' -C "$(dirname "$EVID")" "$(basename "$EVID")"); ok "Bundled: ${o}"; echo "$o"; }
 
 # ---- preflight risk assessment -------------------------------------------
 declare -a RISK

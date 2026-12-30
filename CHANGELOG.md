@@ -11,7 +11,7 @@
   the upgrade. Third-party sources come back unchanged, as before.
 - **Evidence holds no passwords from APT sources.** Original files go to
   `/var/backups/apt-patch/`, the evidence gets a copy without `user:password@`. `bundle`
-  leaves out the originals that earlier versions kept there. New files are for root only.
+  leaves out the originals that earlier versions kept there. These directories are for root only.
 - **`verify` ends with exit 1 when something is wrong:** a new failed unit, a web port that
   was open before the patch and is not now, a pending reboot, or a portal that does not
   answer with HTTP 2xx or 3xx. The whole output is kept in `verify.txt`.
