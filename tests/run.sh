@@ -113,7 +113,7 @@ preflight_risk(){ RISK=(); }; reachable(){ :; }; capture_state(){ :; }; write_su
 dpkg(){ :; }; confirm(){ [[ "$1" != Reboot* ]]; }
 apt-get(){ if [[ "$*" == *" update"* ]]; then echo "$SAYS"; return "$RC"; fi
   if [[ "$*" == *" -s "* ]]; then echo "0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded."; return; fi
-  echo "$*" > "$T/upgrade-args"; echo ran > "$T/upgraded"; return "${upgrade_fails:-0}"; }'
+  echo "$*" > "$T/upgrade-args"; umask > "$T/upgrade-umask"; echo ran > "$T/upgraded"; return "${upgrade_fails:-0}"; }'
 patch_case(){ # $1 name, $2 exit, $3 update exit, $4 update output, $5 flags, $6 upgrade expected, $7 extra stub
   echo no > "$T/upgraded"; rm -f "$T"/parts/*
   echo "deb http://u:secret@third.test x main" > "$T/parts/third.list"
@@ -134,6 +134,8 @@ cp "$T/Release" "${S}_Release"
 patch_case "valid signatures" 0 0 "W: EXPKEYSIG" --trust-archive ran
 expect "  no trusted mark left behind" "$(grep -c trusted "$T/sources.list" || true)" 0
 expect "  configuration files are kept" "$(grep -c -- --force-confold "$T/upgrade-args")" 1
+expect "  APT runs with the caller's umask" "$(cat "$T/upgrade-umask")" "$(umask)"
+expect "  evidence and backup are for root only" "$(stat -c %a "$T/evid" "$(readlink "$T/evid/latest")" "$T/backup" | paste -sd' ')" "700 700 700"
 expect "  no password in the evidence" "$(grep -rl secret "$T/evid" | wc -l)" 0
 expect "  original in the backup" "$(cat "$T"/backup/*/sources.list | head -n 1)" "deb http://u:secret@original.test jessie main"
 patch_case "failed upgrade keeps the archive" 1 0 "" --trust-archive ran 'upgrade_fails=1'
