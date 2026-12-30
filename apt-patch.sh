@@ -16,8 +16,8 @@
 #   ./apt-patch.sh diagnose                        # read-only overview (safe for an SSH loop)
 #   ./apt-patch.sh migrate-plan                    # read-only migration-assessment report
 #   ./apt-patch.sh patch [--yes] [--dist-upgrade] [--with-thirdparty] [--trust-archive] [--force]
-#                        #   --trust-archive: accept the EOL archive's expired signing keys (required
-#                        #   for archive.debian.org, whose release keys expire by policy)
+#                        #   --trust-archive: accept the EOL archive's expired signing keys for this
+#                        #   run (needed for archive.debian.org); signatures are still checked
 #                        #   --force: proceed even if preflight flags the host as a rebuild candidate
 #   ./apt-patch.sh cleanup-kernels                 # apt-get autoremove old kernels, with preview
 #   ./apt-patch.sh verify [URL] [--reset-failed]   # post-reboot validation (+ optional portal test)
@@ -35,7 +35,10 @@ SOURCES_MAIN="/etc/apt/sources.list"
 SOURCES_D="/etc/apt/sources.list.d"
 EVID_ROOT="/root/apt-patch-evidence"
 KEEP_KERNELS=2
-APT_OPTS=(-o "Acquire::Check-Valid-Until=false")
+BOOT_DIR="/boot"
+APT_LISTS="/var/lib/apt/lists"
+KEYRINGS=(/usr/share/keyrings/{debian,ubuntu}-archive-*.gpg /etc/apt/trusted.gpg /etc/apt/trusted.gpg.d/*.gpg)
+APT_OPTS=(-o "Acquire::Check-Valid-Until=false" -o "Acquire::Languages=none")
 
 c_blue="\033[1;34m"; c_grn="\033[1;32m"; c_red="\033[1;31m"; c_yel="\033[1;33m"; c_off="\033[0m"
 info(){ echo -e "${c_blue}[*]${c_off} $*"; }
@@ -98,25 +101,81 @@ detect_distro(){
 }
 
 build_sources(){
-  local T=""; [[ "${TRUST_ARCHIVE:-0}" == 1 ]] && T="[trusted=yes] "
   if [[ "$DISTRO" == debian ]]; then
     local major="${VER%%.*}"
     local secsuite
     if [[ -n "$major" && "$major" -ge 11 ]]; then secsuite="${CODENAME}-security"; else secsuite="${CODENAME}/updates"; fi
     ARCHIVE_HOST="archive.debian.org"
     NEW_SOURCES="# Managed by apt-patch.sh — EOL archive for ${CODENAME}
-deb ${T}http://archive.debian.org/debian ${CODENAME} main contrib non-free
-deb ${T}http://archive.debian.org/debian-security ${secsuite} main contrib non-free"
+deb http://archive.debian.org/debian ${CODENAME} main contrib non-free
+deb http://archive.debian.org/debian-security ${secsuite} main contrib non-free"
     CHECK_URL="http://archive.debian.org/debian/dists/${CODENAME}/Release"
   else
     ARCHIVE_HOST="old-releases.ubuntu.com"
     NEW_SOURCES="# Managed by apt-patch.sh — EOL archive for ${CODENAME}
-deb ${T}http://old-releases.ubuntu.com/ubuntu ${CODENAME} main restricted universe multiverse
-deb ${T}http://old-releases.ubuntu.com/ubuntu ${CODENAME}-updates main restricted universe multiverse
-deb ${T}http://old-releases.ubuntu.com/ubuntu ${CODENAME}-security main restricted universe multiverse"
+deb http://old-releases.ubuntu.com/ubuntu ${CODENAME} main restricted universe multiverse
+deb http://old-releases.ubuntu.com/ubuntu ${CODENAME}-updates main restricted universe multiverse
+deb http://old-releases.ubuntu.com/ubuntu ${CODENAME}-security main restricted universe multiverse"
     CHECK_URL="http://old-releases.ubuntu.com/ubuntu/dists/${CODENAME}/Release"
   fi
 }
+
+# ---- archive signature ----------------------------------------------------
+# APT rejects an expired key and a forged signature with the same kind of error,
+# and [trusted=yes] silences both. So with --trust-archive APT gets the mark only
+# through a temporary source list, and this check then insists that the exact
+# Release files APT stored are signed by a key from the installed keyring. The
+# only thing it forgives is that the key has expired.
+ARCHIVE_LIST=""
+use_trusted_list(){
+  ARCHIVE_LIST="$(mktemp)"; chmod 644 "$ARCHIVE_LIST"
+  sed 's/^deb /deb [trusted=yes] /' <<<"$NEW_SOURCES" > "$ARCHIVE_LIST"
+  APT_OPTS+=(-o "Dir::Etc::sourcelist=${ARCHIVE_LIST}")
+}
+
+signed_by_known_key(){ # $1.. gpgv file arguments
+  local ring status
+  for ring in "${KEYRINGS[@]}"; do
+    [[ -s "$ring" ]] || continue
+    status="$(gpgv --status-fd 1 --keyring "$ring" "$@" 2>/dev/null || true)"
+    grep -qE '^\[GNUPG:\] (BADSIG|REVKEYSIG)' <<<"$status" && continue
+    grep -qE '^\[GNUPG:\] (GOODSIG|EXPKEYSIG)' <<<"$status" \
+      && grep -q '^\[GNUPG:\] VALIDSIG' <<<"$status" && return 0
+  done
+  return 1
+}
+
+fetch(){ # $1 url, $2 file
+  if command -v curl >/dev/null 2>&1; then curl -sfL -o "$2" "$1"; else wget -q -O "$2" "$1"; fi
+}
+
+verify_archive(){ # every OS source line must have a verified Release file
+  local type url suite rest base name sig ok_=1
+  while read -r type url suite rest; do
+    [[ "$type" == deb ]] || continue
+    base="${url}/dists/${suite}"
+    name="${APT_LISTS}/$(sed 's#^[a-z]*://##; s#/#_#g' <<<"$base")"
+    if [[ -s "${name}_InRelease" ]]; then
+      # nothing may stand outside the signed block
+      if [[ "$(head -n 1 "${name}_InRelease")" == "-----BEGIN PGP SIGNED MESSAGE-----" \
+            && "$(tail -n 1 "${name}_InRelease")" == "-----END PGP SIGNATURE-----" \
+            && "$(grep -c '^-----BEGIN PGP' "${name}_InRelease")" == 2 ]] \
+         && signed_by_known_key "${name}_InRelease"; then
+        ok "  signature verified: ${suite}"; continue
+      fi
+    elif [[ -s "${name}_Release" ]]; then
+      sig="$(mktemp)"
+      if fetch "${base}/Release.gpg" "$sig" && signed_by_known_key "$sig" "${name}_Release"; then
+        rm -f "$sig"; ok "  signature verified: ${suite}"; continue
+      fi
+      rm -f "$sig"
+    fi
+    warn "  no valid archive signature: ${suite}"; ok_=0
+  done <<<"$NEW_SOURCES"
+  [[ "$ok_" == 1 ]]
+}
+
+cleanup(){ restore_thirdparty; [[ -z "$ARCHIVE_LIST" ]] || rm -f "$ARCHIVE_LIST"; }
 
 # ---- evidence -------------------------------------------------------------
 new_evid(){ EVID="${EVID_ROOT}/$(hostname -s)-$(date +%Y%m%d-%H%M%S)"; mkdir -p "$EVID"; ln -sfn "$EVID" "${EVID_ROOT}/latest"; info "Evidence: ${EVID}"; }
@@ -137,7 +196,7 @@ reboot_needed(){
   [[ -f /var/run/reboot-required ]] && return 0
   local run newest
   run="$(uname -r)"
-  newest="$(ls -1 /boot/vmlinuz-* 2>/dev/null | sed 's#.*/vmlinuz-##' | sort -V | tail -1)"
+  newest="$(ls -1 "$BOOT_DIR"/vmlinuz-* 2>/dev/null | sed 's#.*/vmlinuz-##' | sort -V | tail -1 || true)"
   [[ -n "$newest" && "$newest" != "$run" ]]
 }
 
@@ -215,11 +274,15 @@ cmd_patch(){
 
   info "== PHASE 1: source preparation =="
   reachable "$CHECK_URL" || die "Archive not reachable: ${CHECK_URL}. This release may still be supported (use normal mirrors) or access is blocked."
+  trap cleanup EXIT
   cp -a "$SOURCES_MAIN" "${EVID}/sources.list.backup" 2>/dev/null || true
   mkdir -p "${EVID}/sources.list.d.backup"; cp -a "$SOURCES_D"/. "${EVID}/sources.list.d.backup/" 2>/dev/null || true
   printf '%s\n' "$NEW_SOURCES" > "$SOURCES_MAIN"
   ok "Wrote archive sources to ${SOURCES_MAIN}:"; sed 's/^/    /' "$SOURCES_MAIN"
-  [[ "$TRUST_ARCHIVE" == 1 ]] && warn "  --trust-archive: OS archive sources marked [trusted=yes] (accepts EOL expired signing keys)."
+  if [[ "$TRUST_ARCHIVE" == 1 ]]; then
+    use_trusted_list
+    warn "  --trust-archive: expired signing keys are accepted for this run only."
+  fi
   if [[ "$keep_tp" == 0 ]]; then stash_thirdparty; else warn "  keeping third-party sources (--with-thirdparty)"; fi
   # clear any stale/corrupt cached index files (e.g. DATA_ERROR_MAGIC on Translation-*)
   rm -rf /var/lib/apt/lists/partial/* /var/lib/apt/lists/*Translation* 2>/dev/null || true
@@ -231,20 +294,20 @@ cmd_patch(){
   set -e
   # EOL archives are signed with EXPIRED keys (EXPKEYSIG) / missing keys (NO_PUBKEY).
   # This is inherent to archive.debian.org; it cannot be "fixed" by updating the keyring.
-  if grep -qiE 'EXPKEYSIG|NO_PUBKEY|is not signed' "${EVID}/apt-update.log" 2>/dev/null; then
-    if [[ "$TRUST_ARCHIVE" == 1 ]]; then
-      warn "Archive signed with expired/absent keys — proceeding because --trust-archive is set."
-    else
-      warn "The EOL archive is signed with EXPIRED or missing keys:"
-      grep -iE 'EXPKEYSIG|NO_PUBKEY' "${EVID}/apt-update.log" | sed 's/^/    /' | head -6
-      echo
-      warn "This is normal for archive.${DISTRO}.org EOL releases — the signing keys expired by policy"
-      warn "and updating the keyring does NOT clear it. To proceed you must consciously trust the"
-      warn "official archive over HTTP. Re-run with --trust-archive to mark the OS sources [trusted=yes]:"
-      echo -e "    ${c_grn}$0 patch --trust-archive${c_off}"
-      [[ "$keep_tp" == 0 ]] && restore_thirdparty
-      die "Stopped: signature verification cannot pass on an EOL archive without --trust-archive."
-    fi
+  if [[ "$TRUST_ARCHIVE" == 1 ]]; then
+    verify_archive || { rm -f "${APT_LISTS:?}/${ARCHIVE_HOST:?}"_*; die "Stopped before the upgrade: the archive is not signed by a key in this host's keyring. If the keyring is missing, reinstall ${DISTRO}-archive-keyring or ${DISTRO}-keyring from a verified copy. Otherwise something on the network may be altering the download."; }
+  elif grep -qiE 'EXPKEYSIG|NO_PUBKEY|is not signed' "${EVID}/apt-update.log" 2>/dev/null; then
+    warn "The EOL archive is signed with EXPIRED or missing keys:"
+    grep -iE 'EXPKEYSIG|NO_PUBKEY' "${EVID}/apt-update.log" | sed 's/^/    /' | head -6 || true
+    echo
+    warn "Expired keys are normal for EOL releases, and updating the keyring does not clear"
+    warn "them. Re-run with --trust-archive to accept them. The signatures are still checked:"
+    echo -e "    ${c_grn}$0 patch --trust-archive${c_off}"
+    die "Stopped: APT cannot verify an EOL archive without --trust-archive."
+  fi
+  # Stale or missing indexes would later look like "no outstanding upgrades".
+  if [[ "$urc" -ne 0 ]] || grep -qE 'Failed to fetch|Some index files failed' "${EVID}/apt-update.log"; then
+    die "apt-get update did not refresh every index (exit ${urc}). Nothing was upgraded. See ${EVID}/apt-update.log"
   fi
   capture_state before; ok "Captured."
 
@@ -258,7 +321,7 @@ cmd_patch(){
     apt-get "${APT_OPTS[@]}" "$action" 2>&1 | tee "${EVID}/apt-upgrade.log"
   fi
   local rc="${PIPESTATUS[0]}"; set -e
-  [[ "$keep_tp" == 0 ]] && restore_thirdparty
+  if [[ "$keep_tp" == 0 ]]; then restore_thirdparty; fi
   [[ "$rc" -eq 0 ]] || die "apt-get ${action} ended with exit ${rc} (aborted or error). See ${EVID}/apt-upgrade.log"
   ok "Upgrade complete."
 
@@ -416,18 +479,19 @@ preflight_risk(){
   esac
   local run newest
   run="$(uname -r)"
-  newest="$(ls -1 /boot/vmlinuz-* 2>/dev/null | sed 's#.*/vmlinuz-##' | sort -V | tail -1)"
+  newest="$(ls -1 "$BOOT_DIR"/vmlinuz-* 2>/dev/null | sed 's#.*/vmlinuz-##' | sort -V | tail -1 || true)"
   [[ -n "$newest" && "$newest" != "$run" ]] && RISK+=("running kernel ${run} is not the newest installed (${newest}) — a prior upgrade was never rebooted")
   if dpkg -l 2>/dev/null | awk '/^ii/{print $2}' | grep -qiE '^(xserver-xorg-core|lightdm|gdm3?|libreoffice-core|gnome-shell|task-desktop)(:.*)?$'; then
     RISK+=("desktop packages present (Xorg / display-manager / LibreOffice) on a server")
   fi
   [[ "$INIT" != systemd ]] && RISK+=("legacy init (${INIT}); a supported target uses systemd — expect service/unit changes")
   local avail obs
-  avail="$(grep -h '^Package: ' /var/lib/apt/lists/*_Packages 2>/dev/null | awk '{print $2}' | sort -u)"
+  avail="$(grep -h '^Package: ' "$APT_LISTS"/*_Packages 2>/dev/null | awk '{print $2}' | sort -u || true)"
   if [[ -n "$avail" ]]; then
     obs="$(comm -23 <(dpkg-query -W -f='${Package}\n' 2>/dev/null | sort -u) <(echo "$avail") | wc -l)"
     [[ "${obs:-0}" -gt 150 ]] && RISK+=("${obs} installed packages have no candidate in the archive — system was likely dragged across releases")
   fi
+  return 0   # a false [[ ]] above must not end the script under set -e
 }
 preflight_gate(){ # honors FORCE
   if [[ ${#RISK[@]} -eq 0 ]]; then ok "Preflight: no elevated-risk signals."; return 0; fi
@@ -459,4 +523,5 @@ main(){
     *) sed -n '2,33p' "$0"; exit 1 ;;
   esac
 }
-main "$@"
+# Run only when executed, so the tests can source the functions.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi
